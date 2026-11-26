@@ -12,7 +12,7 @@ from poker.player import Blind
 
 
 # =====================================================================================================================
-# v1: push/fold when short, Chen + position preflop, Monte Carlo equity against opponents' ranges after the flop.
+# v1: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop.
 # Every path ends in legalise(), and any error falls back to defaultAI, so the bot always returns a valid action.
 # =====================================================================================================================
 
@@ -30,31 +30,51 @@ DECK = [Card(rank, suit) for rank in Rank for suit in Suit]
 VALUE = {rank: value for value, rank in enumerate(Rank, start=2)}
 
 
-def chen(a: Card, b: Card) -> float:
-    # Bill Chen's score for two cards
-    high, low = sorted((VALUE[a.rank], VALUE[b.rank]), reverse=True)
-    score = {14: 10, 13: 8, 12: 7, 11: 6}.get(high, high / 2)
-    if high == low:
-        return max(score * 2, 5)
-    gap = high - low - 1
-    score -= {0: 0, 1: 1, 2: 2, 3: 4}.get(gap, 5)
-    if a.suit is b.suit:
-        score += 2
-    if gap <= 1 and high < 12:
-        score += 1
-    return score
+# How often each of the 169 kinds of starting hand beats one random hand once all five board cards are dealt
+# (20,000 simulated deals each). "s" is suited (same suit), "o" offsuit, and a pair has neither.
+WIN_VS_RANDOM = {
+    "AA": 0.853, "KK": 0.819, "QQ": 0.8, "JJ": 0.775, "TT": 0.753, "99": 0.72, "88": 0.685, "AKs": 0.676, "77": 0.667, "AQs": 0.661,
+    "AKo": 0.656, "AJs": 0.654, "ATs": 0.653, "AQo": 0.64, "66": 0.635, "KQs": 0.632, "AJo": 0.631, "A9s": 0.63, "ATo": 0.629, "KJs": 0.625,
+    "A8s": 0.621, "KTs": 0.618, "KQo": 0.613, "A7s": 0.607, "KJo": 0.605, "KTo": 0.602, "A9o": 0.602, "A6s": 0.601, "55": 0.6, "K9s": 0.599,
+    "A8o": 0.599, "QJs": 0.598, "A5s": 0.598, "QTs": 0.594, "A7o": 0.59, "A4s": 0.588, "A6o": 0.582, "K8s": 0.581, "A3s": 0.581, "Q9s": 0.579,
+    "K9o": 0.577, "QJo": 0.575, "K7s": 0.575, "44": 0.574, "JTs": 0.573, "A2s": 0.573, "A5o": 0.573, "QTo": 0.569, "K6s": 0.569, "A4o": 0.567,
+    "Q8s": 0.562, "A3o": 0.562, "J9s": 0.561, "K5s": 0.557, "K8o": 0.556, "Q9o": 0.555, "K7o": 0.551, "A2o": 0.551, "JTo": 0.55, "T9s": 0.545,
+    "K4s": 0.545, "Q7s": 0.544, "K3s": 0.544, "K6o": 0.543, "J8s": 0.542, "K2s": 0.538, "33": 0.537, "Q8o": 0.536, "J9o": 0.534, "Q6s": 0.534,
+    "K5o": 0.533, "Q5s": 0.53, "K4o": 0.526, "J7s": 0.524, "T8s": 0.519, "Q7o": 0.519, "T9o": 0.518, "Q4s": 0.518, "J8o": 0.509, "Q3s": 0.509,
+    "K3o": 0.509, "98s": 0.508, "K2o": 0.506, "Q5o": 0.505, "Q6o": 0.505, "T7s": 0.504, "J5s": 0.502, "Q2s": 0.502, "22": 0.499, "J6s": 0.499,
+    "J7o": 0.496, "T6s": 0.493, "97s": 0.492, "T8o": 0.491, "J4s": 0.491, "Q4o": 0.491, "98o": 0.487, "J3s": 0.484, "96s": 0.481, "J6o": 0.48,
+    "Q3o": 0.48, "T7o": 0.479, "J2s": 0.475, "87s": 0.474, "T5s": 0.471, "J5o": 0.47, "Q2o": 0.468, "J4o": 0.464, "T6o": 0.462, "97o": 0.46,
+    "T4s": 0.46, "T3s": 0.458, "86s": 0.457, "95s": 0.451, "76s": 0.45, "J3o": 0.448, "85s": 0.447, "J2o": 0.445, "T2s": 0.444, "87o": 0.443,
+    "96o": 0.443, "94s": 0.44, "75s": 0.439, "65s": 0.438, "T5o": 0.437, "T4o": 0.435, "84s": 0.431, "93s": 0.43, "T3o": 0.43, "86o": 0.427,
+    "95o": 0.425, "92s": 0.424, "74s": 0.423, "76o": 0.419, "T2o": 0.417, "85o": 0.416, "54s": 0.415, "64s": 0.408, "83s": 0.408, "94o": 0.405,
+    "82s": 0.404, "75o": 0.402, "65o": 0.397, "53s": 0.396, "73s": 0.396, "63s": 0.395, "93o": 0.395, "84o": 0.393, "92o": 0.391, "43s": 0.387,
+    "74o": 0.386, "52s": 0.383, "64o": 0.382, "54o": 0.379, "72s": 0.379, "62s": 0.374, "83o": 0.374, "82o": 0.372, "42s": 0.369, "63o": 0.361,
+    "32s": 0.36, "73o": 0.36, "53o": 0.359, "43o": 0.353, "72o": 0.349, "52o": 0.348, "62o": 0.335, "42o": 0.332, "32o": 0.325,
+}
+CHARS = {rank: "23456789TJQKA"[value - 2] for rank, value in VALUE.items()}
 
 
-RANKED = sorted(combinations(DECK, 2), key=lambda pair: -chen(*pair))  # All 1326 starting hands, best first
-_SCORES_ASC = sorted(chen(*pair) for pair in RANKED)
+def hand_key(a: Card, b: Card) -> str:
+    high, low = sorted((a, b), key=lambda card: VALUE[card.rank], reverse=True)
+    if high.rank == low.rank:
+        return CHARS[high.rank] * 2
+    return CHARS[high.rank] + CHARS[low.rank] + ("s" if high.suit is low.suit else "o")
+
+
+def strength(a: Card, b: Card) -> float:
+    return WIN_VS_RANDOM[hand_key(a, b)]
+
+
+RANKED = sorted(combinations(DECK, 2), key=lambda pair: -strength(*pair))  # All 1326 starting hands, best first
+_STRENGTHS_ASC = sorted(strength(*pair) for pair in RANKED)
 
 
 def percentile(cards) -> float:
-    # 0.0 = the best starting hand, 1.0 = the worst. Ties share the middle of their block.
-    score = chen(*cards)
-    better = len(_SCORES_ASC) - bisect_right(_SCORES_ASC, score)
-    equal = bisect_right(_SCORES_ASC, score) - bisect_left(_SCORES_ASC, score)
-    return (better + equal / 2) / len(_SCORES_ASC)
+    # 0.0 = the best starting hand, 1.0 = the worst, by share of all 1326 hands. Ties share the middle of their block.
+    score = strength(*cards)
+    better = len(_STRENGTHS_ASC) - bisect_right(_STRENGTHS_ASC, score)
+    equal = bisect_right(_STRENGTHS_ASC, score) - bisect_left(_STRENGTHS_ASC, score)
+    return (better + equal / 2) / len(_STRENGTHS_ASC)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -195,10 +215,15 @@ class Table:
 # Decisions
 # ---------------------------------------------------------------------------------------------------------------------
 
+# Share of hands to go all in with when nobody has raised, at 10 big blinds, by how many players act after us.
+# Roughly the published push/fold (Nash) charts: 1 behind is the small blind, 2 the button, 3 the cutoff, and so on.
+SHOVE_AT_10BB = {0: 1.0, 1: 0.58, 2: 0.37, 3: 0.27, 4: 0.21, 5: 0.17, 6: 0.14, 7: 0.12}
+
+
 def shove_width(table: Table) -> float:
-    # Share of hands to open-shove with: wider in late position and the shorter we are
-    base = 1.2 / (table.behind + 1)
-    return min(1.0, base * (10 / max(table.effective_bb, 1)) ** 0.7)
+    # Wider the shorter we are: about 1.5x the 10 big blind range at 5 big blinds, and 0.9x at 12
+    base = SHOVE_AT_10BB.get(table.behind, 0.12)
+    return min(1.0, base * (10 / max(table.effective_bb, 1)) ** 0.6)
 
 
 def open_width(table: Table) -> float:
@@ -251,6 +276,8 @@ def preflop(table: Table, deadline: float) -> Action:
         if reraise >= 0.4 * stack or table.facing_all_in:
             return Action.raise_by(max(table.left, 1)) if not table.facing_all_in else Action.call()
         return Action.raise_by(reraise)
+    # Tested: calling whenever the maths says yes (no discount, no cap) scored ~230 points worse on two tables, as more
+    # players can still raise behind us and we don't always see all five cards. So discount, and cap big calls.
     if call_ev(win, table, 0.85) > 0 and (table.to_call <= 0.25 * stack or win > 0.5):
         return Action.call()
     return Action.check() if table.to_call == 0 else Action.fold()
