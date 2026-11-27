@@ -20,6 +20,7 @@ from poker.player import Blind
 #   v1   push/fold below 12 big blinds, Chen score + position preflop, exploiter-style play after the flop
 #   v1.1 hands ranked by win rate against a random hand; short-stack shoves from push/fold charts
 #   v2   tracks how often each opponent folds to a preflop raise, and steals / re-raises when they fold enough
+#   v2.1 fixes learning from past hands, which stopped after the first tournament in a process (as in `poker test`)
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
@@ -88,14 +89,15 @@ def percentile(cards) -> float:
 # ---------------------------------------------------------------------------------------------------------------------
 
 stats: defaultdict[int | None, Counter] = defaultdict(Counter)
-last_hand = 0
+learned: set[tuple] = set()  # Hands already learned from, by number and who played. Not just the last number, as
+                             # `poker test` plays many tournaments in one process and each starts again at hand 1.
 
 
 def learn(record: HandRecord):
-    global last_hand
-    if record.number <= last_hand:  # Learn from each hand exactly once
+    key = (record.number, tuple(p.id for p in record.players))
+    if key in learned:  # Learn from each hand exactly once
         return
-    last_hand = record.number
+    learned.add(key)
 
     top, street = 0, 0  # The biggest bet on this street so far
     for action in record.actions:
