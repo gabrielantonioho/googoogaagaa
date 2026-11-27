@@ -12,15 +12,19 @@ from poker.player import Blind
 
 
 # =====================================================================================================================
-# v2: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
-# and raises, re-raises and shoves with any hand when the chance that everyone folds makes it pay ("fold equity").
-# Every path ends in legalise(), and any error falls back to defaultAI, so the bot always returns a valid action.
+# v3: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
+# where an opponent who bets or calls after the flop is assumed to hold cards that fit the board, as often as their
+# play so far suggests. Every path ends in legalise(), and any error falls back to defaultAI, so it always returns a
+# valid action.
 #
 # History:
 #   v1   push/fold below 12 big blinds, Chen score + position preflop, exploiter-style play after the flop
 #   v1.1 hands ranked by win rate against a random hand; short-stack shoves from push/fold charts
 #   v2   tracks how often each opponent folds to a preflop raise, and steals / re-raises when they fold enough
 #   v2.1 fixes learning from past hands, which stopped after the first tournament in a process (as in `poker test`)
+#   v3   back to v1.1 without v2's steals, which strong opponents punish, plus narrowing opponents' hands by the board
+#        and v2.1's learning fix. On a 28-bot test field with 6 exploiter copies it scored 1368 (2nd) vs v2.1's 1159
+#        (9th); against the 18 examples alone, 1699 vs v2.1's 1788.
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
@@ -84,6 +88,19 @@ def percentile(cards) -> float:
     return (better + equal / 2) / len(_STRENGTHS_ASC)
 
 
+def connects(hand: list, board: list) -> bool:
+    # Whether two cards make something with the board beyond what the board shows on its own (a pair or better using
+    # their own cards), or have a flush draw. Before the flop every hand counts.
+    if len(board) < 3:
+        return True
+    if evaluate(hand + board)[0] > evaluate(board)[0]:
+        return True
+    if len(board) < 5:
+        suits = Counter(card.suit for card in hand + board)
+        return any(count >= 4 and any(card.suit == suit for card in hand) for suit, count in suits.items())
+    return False
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Opponent notes (module globals live for the whole tournament; ids stay the same even across tables)
 # ---------------------------------------------------------------------------------------------------------------------
@@ -106,9 +123,6 @@ def learn(record: HandRecord):
         if street > 0 and top > 0:  # Facing a bet after the flop
             stats[action.id]["faced"] += 1
             stats[action.id]["folded"] += action.kind is Action.Kind.FOLD
-        if street == 0 and top > record.big_blind:  # Facing a raise before the flop (blinds aren't actions)
-            stats[action.id]["faced_pre"] += 1
-            stats[action.id]["folded_pre"] += action.kind is Action.Kind.FOLD
         top = max(top, action.chips_bet)
 
     for player in record.players:
@@ -118,6 +132,10 @@ def learn(record: HandRecord):
         stats[player.id]["vpip"] += Action.Kind.CALL in kinds or Action.Kind.RAISE in kinds
         stats[player.id]["pfr"] += Action.Kind.RAISE in kinds
         stats[player.id]["shove"] += any(a.kind is Action.Kind.RAISE and a.all_in for a in preflop)
+        bet_after_flop = any(a.id == player.id and a.street > 0 and a.kind is Action.Kind.RAISE for a in record.actions)
+        if bet_after_flop and player.id in record.shown and len(record.board) >= 3:
+            stats[player.id]["bet_shown"] += 1
+            stats[player.id]["bet_bluffed"] += not connects(list(record.shown[player.id]), list(record.board))
 
 
 def rate(id: int | None, stat: str, of: str, prior: float) -> float:
@@ -138,12 +156,27 @@ def width(state: GameState, id: int | None) -> float:
     else:
         share = 1.0  # Checked their big blind, so any two cards
     postflop_raises = sum(a.kind is Action.Kind.RAISE for a in mine if a.street > 0)
-    return min(1.0, max(0.03, share * 0.6 ** postflop_raises))
+    return min(1.0, max(0.03, share))  # Bets after the flop narrow the range in equity() instead
 
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Monte Carlo equity
 # ---------------------------------------------------------------------------------------------------------------------
+
+def weak_keep(state: GameState, id: int | None) -> float:
+    # How likely this opponent is to have played this hand so far with cards that don't connect with the board.
+    # Each bet or raise after the flop keeps such hands only as often as they bluff; each call of a bet keeps them
+    # as often as they don't fold to bets (a player who calls everything could have anything).
+    keep = 1.0
+    for a in state.history:
+        if a.id != id or a.street == 0:
+            continue
+        if a.kind is Action.Kind.RAISE:
+            keep *= rate(id, "bet_bluffed", "bet_shown", 0.35)
+        elif a.kind is Action.Kind.CALL:
+            keep *= 1 - rate(id, "folded", "faced", 0.4)
+    return max(keep, 0.05)
+
 
 def equity(state: GameState, opponents: list, deadline: float) -> float:
     # Our chance of winning at showdown against each opponent's range, run until the time budget or MAX_SIMS
@@ -152,15 +185,17 @@ def equity(state: GameState, opponents: list, deadline: float) -> float:
         return 1.0
     known = set(hole) | set(board)
     widths = [width(state, p.id) for p in opponents]
+    keeps = [weak_keep(state, p.id) for p in opponents]
     wins, sims = 0.0, 0
     while sims < MAX_SIMS and (sims < MIN_SIMS or time.perf_counter() < deadline):
         dead, hands = set(known), []
-        for share in widths:
+        for share, keep in zip(widths, keeps):
             top = max(1, int(share * len(RANKED)))
             for _ in range(50):  # A hand from the top of their range, none of whose cards are already dealt
                 pair = RANKED[random.randrange(top)]
                 if pair[0] not in dead and pair[1] not in dead:
-                    break
+                    if keep >= 1 or random.random() < keep or connects(list(pair), board):
+                        break
             else:
                 pair = tuple(random.sample([c for c in DECK if c not in dead], 2))
             hands.append(list(pair))
@@ -248,72 +283,31 @@ def call_ev(win: float, table: Table, realise: float = 1.0) -> float:
     return realise * win * (table.pot + cost) - cost
 
 
-def fold_chance(table: Table) -> float:
-    # The chance that every opponent still in folds to a raise from us ("fold equity"), from how they've played so far
-    chance = 1.0
-    for p in table.opponents:
-        if p.chips_in_stack == 0:
-            return 0.0  # Someone all in can't fold
-        if not table.preflop:
-            chance *= rate(p.id, "folded", "faced", 0.4)
-            continue
-        entered = any(a.id == p.id and a.street == 0 and a.kind in (Action.Kind.CALL, Action.Kind.RAISE)
-                      for a in table.state.history)
-        if entered:  # They've put chips in already: how often they give up when raised
-            chance *= rate(p.id, "folded_pre", "faced_pre", 0.4)
-        else:        # Yet to act, or only posted a blind: they fold unless it's a hand they'd play
-            chance *= 1 - rate(p.id, "vpip", "hands", 0.3)
-    return chance
-
-
-def raise_ev(win: float, table: Table, size: int, folds: float) -> float:
-    # From examples/exploiter.py: we win the pot now when everyone folds, and otherwise play a bigger pot, a bit worse
-    # off (0.85) as they call with their better hands. `size` is on top of calling.
-    pot, to_call = table.pot, table.to_call
-    return folds * pot + (1 - folds) * (0.85 * win * (pot + to_call + 2 * size) - to_call - size)
-
-
 def push_fold(table: Table, deadline: float) -> Action:
     pct = percentile(table.me.hole_cards)
-    shove = max(table.left, 1)
-    give_up = Action.check() if table.to_call == 0 else Action.fold()
+    all_in = Action.raise_by(max(table.left, 1))
 
     if table.max_bet <= table.bb:  # Nobody has raised: shove or fold (check if free)
         if pct <= shove_width(table):
-            return Action.raise_by(shove)
-        if not table.can_raise:
-            return give_up
-        # Outside the chart, still shove when the table folds often enough to make it pay
-        win = equity(table.state, table.opponents, deadline)
-        checking = call_ev(win, table, 0.85) if table.to_call == 0 else 0
-        return Action.raise_by(shove) if raise_ev(win, table, shove, fold_chance(table)) > max(checking, 0) else give_up
+            return all_in
+        return Action.check() if table.to_call == 0 else Action.fold()
 
-    # Someone raised: compare calling, re-shoving (which also wins when they fold) and folding
+    # Someone raised: compare our equity against their range with the price of calling
     win = equity(table.state, table.opponents, deadline)
-    calling = call_ev(win, table)
-    if table.can_raise and not table.facing_all_in:
-        if raise_ev(win, table, shove, fold_chance(table)) > max(calling, 0):
-            return Action.raise_by(shove)
-    if calling > 0:
-        return Action.call()
-    return give_up
+    if call_ev(win, table) > 0:
+        # If they aren't all in, re-shoving also wins when they fold, so prefer it
+        return all_in if table.can_raise and not table.facing_all_in else Action.call()
+    return Action.check() if table.to_call == 0 else Action.fold()
 
 
 def preflop(table: Table, deadline: float) -> Action:
     pct = percentile(table.me.hole_cards)
     bb = table.bb
-    stack = table.me.chips_in_stack
 
     if table.max_bet <= bb:  # Unopened, or only limpers
-        size = max(int(2.5 * bb + table.limpers * bb) - table.max_bet, 1)
         if pct <= open_width(table):
-            return Action.raise_by(size)
-        # Outside our opening chart: raise anyway when the players left fold often enough (a "steal")
-        if table.can_raise:
-            win = equity(table.state, table.opponents, deadline)
-            calling = call_ev(win, table, 0.85)
-            if raise_ev(win, table, size, fold_chance(table)) > max(calling, 0):
-                return Action.raise_by(size)
+            target = int(2.5 * bb + table.limpers * bb)
+            return Action.raise_by(max(target - table.max_bet, 1))
         if table.to_call == 0:
             return Action.check()
         if table.to_call <= bb and pct <= 1.5 * open_width(table) and table.limpers:
@@ -322,21 +316,15 @@ def preflop(table: Table, deadline: float) -> Action:
 
     # Facing a raise
     win = equity(table.state, table.opponents, deadline)
-    reraise = 2 * table.max_bet  # On top of calling, so the total is 3x their bet
-    if reraise >= 0.4 * stack:
-        reraise = max(table.left, 1)  # That much commits us anyway, so go all in
+    stack = table.me.chips_in_stack
     if pct <= 0.03 or (win > 0.6 and len(table.opponents) == 1):
-        return Action.call() if table.facing_all_in else Action.raise_by(reraise)
-
+        reraise = 2 * table.max_bet  # On top of calling, so the total is 3x their bet
+        if reraise >= 0.4 * stack or table.facing_all_in:
+            return Action.raise_by(max(table.left, 1)) if not table.facing_all_in else Action.call()
+        return Action.raise_by(reraise)
     # Tested: calling whenever the maths says yes (no discount, no cap) scored ~230 points worse on two tables, as more
     # players can still raise behind us and we don't always see all five cards. So discount, and cap big calls.
-    calling = call_ev(win, table, 0.85)
-    if not (table.to_call <= 0.25 * stack or win > 0.5):
-        calling = float("-inf")  # Too big a call for this hand
-    if table.can_raise and not table.facing_all_in:
-        if raise_ev(win, table, reraise, fold_chance(table)) > max(calling, 0):
-            return Action.raise_by(reraise)  # A re-raise ("3-bet") that wins often enough when they fold
-    if calling > 0:
+    if call_ev(win, table, 0.85) > 0 and (table.to_call <= 0.25 * stack or win > 0.5):
         return Action.call()
     return Action.check() if table.to_call == 0 else Action.fold()
 
