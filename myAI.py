@@ -12,7 +12,7 @@ from poker.player import Blind
 
 
 # =====================================================================================================================
-# v3.2: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
+# v3.5: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
 # where an opponent who bets or calls after the flop is assumed to hold cards that fit the board, as often as their
 # play so far suggests. Every path ends in legalise(), and any error falls back to defaultAI, so it always returns a
 # valid action.
@@ -28,12 +28,18 @@ from poker.player import Blind
 #   v3.2 v3, plus raises with hands outside the opening chart when nobody has raised yet, but only when everyone
 #        left is a proven folder: watched for 20+ hands and folding at least 60% of the time. Scored 1302 (4th) vs
 #        v3's 1353 on the 28-bot field, and 1804 (1st, ahead of exploiter) vs v3's 1699 against the examples alone.
+#   v3.4 v3.2, but after the flop it no longer goes all in with under a 40% chance of winning, unless everyone left
+#        is a proven folder. Those all-in bluffs were the most common way v3.2 went out.
+#   v3.5 notes how each opponent plays when short (under 10 big blinds) apart from when deeper. Many bots shove any two
+#        cards when short but only premiums when deep; v3.4 read every shove as premium and folded too often.
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
 TIME_BUDGET = 0.3       # Seconds of Monte Carlo per decision at most (the limit is 1s, on one CPU in the tournament)
 MAX_SIMS = 600          # Enough for a steady estimate, and keeps `poker test` quick
 MIN_SIMS = 40
+SHORT_OPPONENT_BB = 10    # An opponent with fewer big blinds than this is noted as short: the usual push/fold line
+ALL_IN_BLUFF_BELOW = 0.4  # After the flop, don't go all in with less than this chance of winning (see postflop)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -137,7 +143,17 @@ def learn(record: HandRecord):
         stats[player.id]["hands"] += 1
         stats[player.id]["vpip"] += Action.Kind.CALL in kinds or Action.Kind.RAISE in kinds
         stats[player.id]["pfr"] += Action.Kind.RAISE in kinds
-        stats[player.id]["shove"] += any(a.kind is Action.Kind.RAISE and a.all_in for a in preflop)
+        shoved = any(a.kind is Action.Kind.RAISE and a.all_in for a in preflop)
+        stats[player.id]["shove"] += shoved
+        # The same, apart for when they started the hand short and when deeper, as many players change gear when short
+        start = player.chips_in_stack + player.chips_bet - record.won.get(player.id, 0)
+        if start < SHORT_OPPONENT_BB * max(1, record.big_blind):
+            stats[player.id]["hands_short"] += 1
+            stats[player.id]["vpip_short"] += Action.Kind.CALL in kinds or Action.Kind.RAISE in kinds
+            stats[player.id]["shove_short"] += shoved
+        else:
+            stats[player.id]["hands_deep"] += 1
+            stats[player.id]["shove_deep"] += shoved
         bet_after_flop = any(a.id == player.id and a.street > 0 and a.kind is Action.Kind.RAISE for a in record.actions)
         if bet_after_flop and player.id in record.shown and len(record.board) >= 3:
             stats[player.id]["bet_shown"] += 1
@@ -149,12 +165,22 @@ def rate(id: int | None, stat: str, of: str, prior: float) -> float:
     return (stats[id][stat] + prior * 5) / (stats[id][of] + 5)
 
 
+def is_short(state: GameState, id: int | None) -> bool:
+    # Whether this player has fewer than SHORT_OPPONENT_BB big blinds, counting what they've bet this hand
+    p = next((p for p in state.players if p.id == id), None)
+    return p is not None and p.chips_in_stack + p.chips_bet < SHORT_OPPONENT_BB * max(1, state.big_blind)
+
+
 def width(state: GameState, id: int | None) -> float:
     # The share of starting hands this opponent would play the way they have this hand
     mine = [a for a in state.history if a.id == id]
     preflop = [a for a in mine if a.street == 0]
     if any(a.kind is Action.Kind.RAISE and a.all_in for a in preflop):
-        share = rate(id, "shove", "hands", 0.08)
+        # How often they shove at about this stack size. A short stack is assumed wide until we've seen them.
+        if is_short(state, id):
+            share = rate(id, "shove_short", "hands_short", 0.35)
+        else:
+            share = rate(id, "shove_deep", "hands_deep", 0.08)
     elif any(a.kind is Action.Kind.RAISE for a in preflop):
         share = rate(id, "pfr", "hands", 0.15)
     elif any(a.kind is Action.Kind.CALL for a in preflop) or not preflop:
@@ -317,6 +343,8 @@ def fold_chance(table: Table) -> float:
                       for a in table.state.history)
         if entered:  # They've put chips in already: how often they give up when raised
             chance *= proven_fold_rate(p.id, s["folded_pre"], s["faced_pre"], STEAL_MIN_FACED)
+        elif is_short(table.state, p.id):  # Short: how often they don't play a hand when short, as many shove any two
+            chance *= proven_fold_rate(p.id, s["hands_short"] - s["vpip_short"], s["hands_short"], STEAL_MIN_HANDS)
         else:        # Yet to act, or only posted a blind: how often they don't play a hand at all
             chance *= proven_fold_rate(p.id, s["hands"] - s["vpip"], s["hands"], STEAL_MIN_HANDS)
         if chance == 0.0:
@@ -405,6 +433,11 @@ def postflop(table: Table, deadline: float) -> Action:
     else:
         size = min(max(int(0.7 * (pot + to_call)), state.min_raise), left)
     raising = folds * pot + (1 - folds) * (0.85 * win * (pot + to_call + 2 * size) - to_call - size)
+
+    # No all-in bluffs: going all in with a weak hand was the most common way v3.2 went out. Allowed only when
+    # everyone left is a proven folder. Smaller bluffs, and all-ins with a strong hand, are unchanged.
+    if size >= left and win < ALL_IN_BLUFF_BELOW and fold_chance(table) == 0:
+        raising = float("-inf")
 
     if table.can_raise and size > 0 and raising > max(calling, 0):
         return Action.raise_by(size)
