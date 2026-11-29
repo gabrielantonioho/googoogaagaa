@@ -32,6 +32,8 @@ from poker.player import Blind
 #        is a proven folder. Those all-in bluffs were the most common way v3.2 went out.
 #   v3.5 notes how each opponent plays when short (under 10 big blinds) apart from when deeper. Many bots shove any two
 #        cards when short but only premiums when deep; v3.4 read every shove as premium and folded too often.
+#   v3.5.1 bug fix: the engine's evaluate() fails on a 4-card board with two pair (about 1 turn in 100), which made
+#        the whole decision fall back to the default bot. Such a board is now ranked as two pair.
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
@@ -97,12 +99,21 @@ def percentile(cards) -> float:
     return (better + equal / 2) / len(_STRENGTHS_ASC)
 
 
+def category(cards: list) -> int:
+    # The kind of hand (0 high card ... 8 straight flush). The engine's evaluate() fails when no card is left over for
+    # a kicker: four cards making two pair, or four of a kind.
+    try:
+        return evaluate(cards)[0]
+    except ValueError:
+        return 7 if 4 in Counter(card.rank for card in cards).values() else 2
+
+
 def connects(hand: list, board: list) -> bool:
     # Whether two cards make something with the board beyond what the board shows on its own (a pair or better using
     # their own cards), or have a flush draw. Before the flop every hand counts.
     if len(board) < 3:
         return True
-    if evaluate(hand + board)[0] > evaluate(board)[0]:
+    if evaluate(hand + board)[0] > category(board):
         return True
     if len(board) < 5:
         suits = Counter(card.suit for card in hand + board)
