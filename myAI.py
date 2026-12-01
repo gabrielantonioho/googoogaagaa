@@ -12,7 +12,7 @@ from poker.player import Blind
 
 
 # =====================================================================================================================
-# v3.5: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
+# v3.8: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
 # where an opponent who bets or calls after the flop is assumed to hold cards that fit the board, as often as their
 # play so far suggests. Every path ends in legalise(), and any error falls back to defaultAI, so it always returns a
 # valid action.
@@ -34,6 +34,10 @@ from poker.player import Blind
 #        cards when short but only premiums when deep; v3.4 read every shove as premium and folded too often.
 #   v3.5.1 bug fix: the engine's evaluate() fails on a 4-card board with two pair (about 1 turn in 100), which made
 #        the whole decision fall back to the default bot. Such a board is now ranked as two pair.
+#   v3.8 a player seen for 8 hands who has never called, bet or raised is taken to fold to anything (about 21 of
+#        the 48 bots in round 8 only ever checked or folded), so the steals start after one orbit, not 20 hands.
+#        Fixes: a short-stack steal counts only the chips an opponent can match as at risk, and a player who
+#        calls or raises in a hand no longer counts as a folding bot in that hand.
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
@@ -140,6 +144,8 @@ def learn(record: HandRecord):
     for action in record.actions:
         if action.street != street:
             top, street = 0, action.street
+        if street > 0 and action.kind in (Action.Kind.CALL, Action.Kind.RAISE):
+            stats[action.id]["post_vol"] += 1  # Put chips in after the flop by choice
         if street > 0 and top > 0:  # Facing a bet after the flop
             stats[action.id]["faced"] += 1
             stats[action.id]["folded"] += action.kind is Action.Kind.FOLD
@@ -329,6 +335,8 @@ def call_ev(win: float, table: Table, realise: float = 1.0) -> float:
 STEAL_MIN_HANDS = 20    # Only count on a player folding once we've watched them for this many hands
 STEAL_MIN_FACED = 5     # ... and seen them face a raise this many times, when it's how they answer raises that matters
 FOLDS_A_LOT = 0.6       # ... and they fold at least this often. Everyone else is assumed not to fold.
+FOLDER_MIN_HANDS = 8    # A player seen this many hands who has never called, bet or raised folds to anything...
+FOLDER_FOLDS = 0.95     # ... this often: not always, as a very tight bot looks the same until it picks up a big hand
 
 
 def proven_fold_rate(id: int | None, folds: int, seen: int, min_seen: int) -> float:
@@ -337,6 +345,17 @@ def proven_fold_rate(id: int | None, folds: int, seen: int, min_seen: int) -> fl
         return 0.0
     rate = folds / seen
     return rate if rate >= FOLDS_A_LOT else 0.0
+
+
+def folder_rate(state: GameState, id: int | None) -> float:
+    # How often a player who has only ever checked or folded folds, once we have seen enough of them, else 0. Not in
+    # a hand where they've called or raised: a tight player looks just like a folding bot until it picks up a big hand.
+    if any(a.id == id and a.kind in (Action.Kind.CALL, Action.Kind.RAISE) for a in state.history):
+        return 0.0
+    s = stats[id]
+    if s["hands"] >= FOLDER_MIN_HANDS and s["vpip"] == 0 and s["post_vol"] == 0:
+        return FOLDER_FOLDS
+    return 0.0
 
 
 def fold_chance(table: Table) -> float:
@@ -348,16 +367,19 @@ def fold_chance(table: Table) -> float:
         if p.chips_in_stack == 0:
             return 0.0  # Someone all in can't fold
         if not table.preflop:
-            chance *= proven_fold_rate(p.id, s["folded"], s["faced"], STEAL_MIN_FACED)
+            chance *= max(proven_fold_rate(p.id, s["folded"], s["faced"], STEAL_MIN_FACED),
+                          folder_rate(table.state, p.id))
             continue
         entered = any(a.id == p.id and a.street == 0 and a.kind in (Action.Kind.CALL, Action.Kind.RAISE)
                       for a in table.state.history)
         if entered:  # They've put chips in already: how often they give up when raised
             chance *= proven_fold_rate(p.id, s["folded_pre"], s["faced_pre"], STEAL_MIN_FACED)
         elif is_short(table.state, p.id):  # Short: how often they don't play a hand when short, as many shove any two
-            chance *= proven_fold_rate(p.id, s["hands_short"] - s["vpip_short"], s["hands_short"], STEAL_MIN_HANDS)
+            chance *= max(proven_fold_rate(p.id, s["hands_short"] - s["vpip_short"], s["hands_short"], STEAL_MIN_HANDS),
+                          folder_rate(table.state, p.id))
         else:        # Yet to act, or only posted a blind: how often they don't play a hand at all
-            chance *= proven_fold_rate(p.id, s["hands"] - s["vpip"], s["hands"], STEAL_MIN_HANDS)
+            chance *= max(proven_fold_rate(p.id, s["hands"] - s["vpip"], s["hands"], STEAL_MIN_HANDS),
+                          folder_rate(table.state, p.id))
         if chance == 0.0:
             return 0.0
     return chance
@@ -368,6 +390,13 @@ def raise_ev(win: float, table: Table, size: int, folds: float) -> float:
     # off (0.85) as they call with their better hands. `size` is on top of calling.
     pot, to_call = table.pot, table.to_call
     return folds * pot + (1 - folds) * (0.85 * win * (pot + to_call + 2 * size) - to_call - size)
+
+
+def at_risk(table: Table) -> int:
+    # What going all in can lose on top of calling: no more than the biggest opponent still in can put in to match it.
+    # A deep stack is in push/fold mode whenever everyone left is short, and must not value a steal as risking it all.
+    most = max((p.chips_in_stack + p.chips_bet for p in table.opponents), default=0) - table.max_bet
+    return max(1, min(table.left, most))
 
 
 def push_fold(table: Table, deadline: float) -> Action:
@@ -381,7 +410,7 @@ def push_fold(table: Table, deadline: float) -> Action:
         if folds > 0:  # Everyone left is a proven folder: shove ("steal") when that wins chips on average
             win = equity(table.state, table.opponents, deadline)
             checking = call_ev(win, table, 0.85) if table.to_call == 0 else 0
-            if raise_ev(win, table, max(table.left, 1), folds) > max(checking, 0):
+            if raise_ev(win, table, at_risk(table), folds) > max(checking, 0):
                 return all_in
         return Action.check() if table.to_call == 0 else Action.fold()
 
