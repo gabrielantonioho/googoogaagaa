@@ -12,7 +12,7 @@ from poker.player import Blind
 
 
 # =====================================================================================================================
-# v3.8: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
+# v4: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
 # where an opponent who bets or calls after the flop is assumed to hold cards that fit the board, as often as their
 # play so far suggests. Every path ends in legalise(), and any error falls back to defaultAI, so it always returns a
 # valid action.
@@ -38,6 +38,9 @@ from poker.player import Blind
 #        the 48 bots in round 8 only ever checked or folded), so the steals start after one orbit, not 20 hands.
 #        Fixes: a short-stack steal counts only the chips an opponent can match as at risk, and a player who
 #        calls or raises in a hand no longer counts as a folding bot in that hand.
+#   v4   re-raises a single raise when the raiser folds to re-raises often enough for it to pay. Notes how often
+#        each player folds when re-raised after raising before the flop: in round 8, several bots opened 20-35
+#        pots a game and folded to 74-100% of re-raises.
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
@@ -141,6 +144,7 @@ def learn(record: HandRecord):
     learned.add(key)
 
     top, street = 0, 0  # The biggest bet on this street so far
+    raised = {}         # Before the flop: what each player had bet when they last raised
     for action in record.actions:
         if action.street != street:
             top, street = 0, action.street
@@ -152,6 +156,11 @@ def learn(record: HandRecord):
         if street == 0 and top > record.big_blind:  # Facing a raise before the flop (blinds aren't actions)
             stats[action.id]["faced_pre"] += 1
             stats[action.id]["folded_pre"] += action.kind is Action.Kind.FOLD
+        if street == 0 and action.id in raised and top > raised[action.id]:  # Re-raised after raising
+            stats[action.id]["faced_rr"] += 1
+            stats[action.id]["folded_rr"] += action.kind is Action.Kind.FOLD
+        if street == 0 and action.kind is Action.Kind.RAISE:
+            raised[action.id] = action.chips_bet
         top = max(top, action.chips_bet)
 
     for player in record.players:
@@ -385,6 +394,28 @@ def fold_chance(table: Table) -> float:
     return chance
 
 
+def reraise_fold_chance(table: Table) -> float:
+    # The chance everyone still in folds to our re-raise of a single raise: the raiser as often as they have folded
+    # when re-raised after raising (from a 30% guess), anyone who called the raise only if proven to fold a lot, and
+    # players still to act as often as they fold to a raise (from 90%: few play on against a raise and a re-raise).
+    chance = 1.0
+    for p in table.opponents:
+        s = stats[p.id]
+        if p.chips_in_stack == 0:
+            return 0.0  # Someone all in can't fold
+        acts = [a.kind for a in table.state.history if a.id == p.id and a.street == 0]
+        if Action.Kind.RAISE in acts:
+            chance *= rate(p.id, "folded_rr", "faced_rr", 0.3)
+        elif Action.Kind.CALL in acts:
+            chance *= max(proven_fold_rate(p.id, s["folded_pre"], s["faced_pre"], STEAL_MIN_FACED),
+                          folder_rate(table.state, p.id))
+        else:
+            chance *= max(rate(p.id, "folded_pre", "faced_pre", 0.9), folder_rate(table.state, p.id))
+        if chance == 0.0:
+            return 0.0
+    return chance
+
+
 def raise_ev(win: float, table: Table, size: int, folds: float) -> float:
     # From examples/exploiter.py: we win the pot now when everyone folds, and otherwise play a bigger pot, a bit worse
     # off (0.85) as they call with their better hands. `size` is on top of calling.
@@ -449,6 +480,16 @@ def preflop(table: Table, deadline: float) -> Action:
         if reraise >= 0.4 * stack or table.facing_all_in:
             return Action.raise_by(max(table.left, 1)) if not table.facing_all_in else Action.call()
         return Action.raise_by(reraise)
+    # Re-raise ("re-steal") a single raise when the raiser folds to re-raises often enough that it pays on average.
+    # Big enough against our stack, the re-raise is all in, and risks only what the biggest opponent can match.
+    if table.raises == 1 and table.can_raise and not table.facing_all_in:
+        folds = reraise_fold_chance(table)
+        if folds > 0:
+            reraise = 2 * table.max_bet
+            shove = reraise >= 0.4 * stack
+            calling = call_ev(win, table, 0.85) if table.to_call <= 0.25 * stack or win > 0.5 else 0.0
+            if raise_ev(win, table, at_risk(table) if shove else reraise, folds) > max(calling, 0):
+                return Action.raise_by(max(table.left, 1) if shove else reraise)
     # Tested: calling whenever the maths says yes (no discount, no cap) scored ~230 points worse on two tables, as more
     # players can still raise behind us and we don't always see all five cards. So discount, and cap big calls.
     if call_ev(win, table, 0.85) > 0 and (table.to_call <= 0.25 * stack or win > 0.5):
