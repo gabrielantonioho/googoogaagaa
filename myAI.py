@@ -12,7 +12,7 @@ from poker.player import Blind
 
 
 # =====================================================================================================================
-# v4.1: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
+# v4.2: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
 # where an opponent who bets or calls after the flop is assumed to hold cards that fit the board, as often as their
 # play so far suggests. Every path ends in legalise(), and any error falls back to defaultAI, so it always returns a
 # valid action.
@@ -44,9 +44,13 @@ from poker.player import Blind
 #   v4.1 for a player still to act who isn't yet proven to fold, guesses how often they fold to a raise from how
 #        often they have folded when raised before the flop (until that's seen, from how often they skip a hand),
 #        so steals start sooner.
+#   v4.2 notes how often a raiser re-raises back when re-raised, and values a light re-raise as if we fold
+#        when that happens: examples/exploiter.py re-raises back about half the time, round 8's openers 0-10%.
+#        Heads-up, shoves or folds below 20 big blinds (12 with more players).
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
+HU_SHORT_STACK_BB = 20  # ... heads-up
 TIME_BUDGET = 0.3       # Seconds of Monte Carlo per decision at most (the limit is 1s, on one CPU in the tournament)
 MAX_SIMS = 600          # Enough for a steady estimate, and keeps `poker test` quick
 MIN_SIMS = 40
@@ -162,6 +166,7 @@ def learn(record: HandRecord):
         if street == 0 and action.id in raised and top > raised[action.id]:  # Re-raised after raising
             stats[action.id]["faced_rr"] += 1
             stats[action.id]["folded_rr"] += action.kind is Action.Kind.FOLD
+            stats[action.id]["raised_rr"] += action.kind is Action.Kind.RAISE
         if street == 0 and action.kind is Action.Kind.RAISE:
             raised[action.id] = action.chips_bet
         top = max(top, action.chips_bet)
@@ -420,6 +425,15 @@ def reraise_fold_chance(table: Table) -> float:
     return chance
 
 
+def reraise_back_chance(table: Table) -> float:
+    # The chance the raiser re-raises us back: as often as they have when re-raised after raising (from a 10% guess)
+    back = 0.0
+    for p in table.opponents:
+        if any(a.id == p.id and a.street == 0 and a.kind is Action.Kind.RAISE for a in table.state.history):
+            back = max(back, rate(p.id, "raised_rr", "faced_rr", 0.1))
+    return back
+
+
 def raise_ev(win: float, table: Table, size: int, folds: float) -> float:
     # From examples/exploiter.py: we win the pot now when everyone folds, and otherwise play a bigger pot, a bit worse
     # off (0.85) as they call with their better hands. `size` is on top of calling.
@@ -492,7 +506,11 @@ def preflop(table: Table, deadline: float) -> Action:
             reraise = 2 * table.max_bet
             shove = reraise >= 0.4 * stack
             calling = call_ev(win, table, 0.85) if table.to_call <= 0.25 * stack or win > 0.5 else 0.0
-            if raise_ev(win, table, at_risk(table) if shove else reraise, folds) > max(calling, 0):
+            size = at_risk(table) if shove else reraise
+            value = raise_ev(win, table, size, folds)
+            if not shove:  # Re-raised back, we fold and lose our share of the pot (all in, they can only call)
+                value -= reraise_back_chance(table) * 0.85 * win * (table.pot + table.to_call + 2 * size)
+            if value > max(calling, 0):
                 return Action.raise_by(max(table.left, 1) if shove else reraise)
     # Tested: calling whenever the maths says yes (no discount, no cap) scored ~230 points worse on two tables, as more
     # players can still raise behind us and we don't always see all five cards. So discount, and cap big calls.
@@ -539,7 +557,8 @@ def decide(state: GameState, deadline: float) -> Action:
     if table.me.chips_in_stack == 0:
         return Action.check()
     if table.preflop:
-        if table.effective_bb < SHORT_STACK_BB:
+        heads_up = sum(p.chips_in_stack + p.chips_bet > 0 for p in state.players) == 2
+        if table.effective_bb < (HU_SHORT_STACK_BB if heads_up else SHORT_STACK_BB):
             return push_fold(table, deadline)
         return preflop(table, deadline)
     return postflop(table, deadline)
