@@ -12,7 +12,7 @@ from poker.player import Blind
 
 
 # =====================================================================================================================
-# v4: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
+# v4.1: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
 # where an opponent who bets or calls after the flop is assumed to hold cards that fit the board, as often as their
 # play so far suggests. Every path ends in legalise(), and any error falls back to defaultAI, so it always returns a
 # valid action.
@@ -41,6 +41,9 @@ from poker.player import Blind
 #   v4   re-raises a single raise when the raiser folds to re-raises often enough for it to pay. Notes how often
 #        each player folds when re-raised after raising before the flop: in round 8, several bots opened 20-35
 #        pots a game and folded to 74-100% of re-raises.
+#   v4.1 for a player still to act who isn't yet proven to fold, guesses how often they fold to a raise from how
+#        often they have folded when raised before the flop (until that's seen, from how often they skip a hand),
+#        so steals start sooner.
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
@@ -386,8 +389,9 @@ def fold_chance(table: Table) -> float:
         elif is_short(table.state, p.id):  # Short: how often they don't play a hand when short, as many shove any two
             chance *= max(proven_fold_rate(p.id, s["hands_short"] - s["vpip_short"], s["hands_short"], STEAL_MIN_HANDS),
                           folder_rate(table.state, p.id))
-        else:        # Yet to act, or only posted a blind: how often they don't play a hand at all
-            chance *= max(proven_fold_rate(p.id, s["hands"] - s["vpip"], s["hands"], STEAL_MIN_HANDS),
+        else:        # Yet to act, or only posted a blind: how often they fold when raised, from how often they
+            # don't play a hand at all (from a 30% guess)
+            chance *= max(rate(p.id, "folded_pre", "faced_pre", 1 - rate(p.id, "vpip", "hands", 0.3)),
                           folder_rate(table.state, p.id))
         if chance == 0.0:
             return 0.0
