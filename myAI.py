@@ -12,7 +12,7 @@ from poker.player import Blind
 
 
 # =====================================================================================================================
-# v4.2: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
+# v4.3: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
 # where an opponent who bets or calls after the flop is assumed to hold cards that fit the board, as often as their
 # play so far suggests. Every path ends in legalise(), and any error falls back to defaultAI, so it always returns a
 # valid action.
@@ -47,6 +47,9 @@ from poker.player import Blind
 #   v4.2 notes how often a raiser re-raises back when re-raised, and values a light re-raise as if we fold
 #        when that happens: examples/exploiter.py re-raises back about half the time, round 8's openers 0-10%.
 #        Heads-up, shoves or folds below 20 big blinds (12 with more players).
+#   v4.3 guesses how often a player bets after the flop with a hand that misses the board from how often they
+#        bet when nobody has yet on that street: in round 8, players who bet ~25% of the time almost never
+#        did it with a miss, and those who bet 85%+ did it as often with a miss as with a hit.
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
@@ -157,6 +160,9 @@ def learn(record: HandRecord):
             top, street = 0, action.street
         if street > 0 and action.kind in (Action.Kind.CALL, Action.Kind.RAISE):
             stats[action.id]["post_vol"] += 1  # Put chips in after the flop by choice
+        if street > 0 and top == 0:  # Free to bet after the flop (nobody has yet on this street)
+            stats[action.id]["free"] += 1
+            stats[action.id]["bet_free"] += action.kind is Action.Kind.RAISE
         if street > 0 and top > 0:  # Facing a bet after the flop
             stats[action.id]["faced"] += 1
             stats[action.id]["folded"] += action.kind is Action.Kind.FOLD
@@ -233,15 +239,24 @@ def weak_keep(state: GameState, id: int | None) -> float:
     # How likely this opponent is to have played this hand so far with cards that don't connect with the board.
     # Each bet or raise after the flop keeps such hands only as often as they bluff; each call of a bet keeps them
     # as often as they don't fold to bets (a player who calls everything could have anything).
-    keep = 1.0
+    keep, bet_on = 1.0, set()  # bet_on: the streets someone has bet on so far
     for a in state.history:
-        if a.id != id or a.street == 0:
-            continue
+        if a.id == id and a.street > 0:
+            if a.kind is Action.Kind.RAISE:  # A first bet on a street, or a raise of one
+                keep *= rate(id, "bet_bluffed", "bet_shown", 0.35 if a.street in bet_on else bluff_prior(id))
+            elif a.kind is Action.Kind.CALL:
+                keep *= 1 - rate(id, "folded", "faced", 0.4)
         if a.kind is Action.Kind.RAISE:
-            keep *= rate(id, "bet_bluffed", "bet_shown", 0.35)
-        elif a.kind is Action.Kind.CALL:
-            keep *= 1 - rate(id, "folded", "faced", 0.4)
+            bet_on.add(a.street)
     return max(keep, 0.05)
+
+
+def bluff_prior(id: int | None) -> float:
+    # How likely a hand that misses the board is to bet, next to one that fits, from how often the player bets when
+    # nobody has. In round 8, players who bet ~25% of the time almost never did it with a miss, ~50% about half as often
+    # as with a hit, and 85%+ just as often: a straight line from 20% to 90%. With no notes, about our old 35%.
+    bets = rate(id, "bet_free", "free", 0.45)
+    return min(1.0, max(0.0, (bets - 0.2) / 0.7))
 
 
 def equity(state: GameState, opponents: list, deadline: float) -> float:
