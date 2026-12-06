@@ -12,7 +12,7 @@ from poker.player import Blind
 
 
 # =====================================================================================================================
-# v4.3: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
+# v4.4: push/fold when short, hand strength + position preflop, Monte Carlo equity against opponents' ranges after the flop,
 # where an opponent who bets or calls after the flop is assumed to hold cards that fit the board, as often as their
 # play so far suggests. Every path ends in legalise(), and any error falls back to defaultAI, so it always returns a
 # valid action.
@@ -50,6 +50,8 @@ from poker.player import Blind
 #   v4.3 guesses how often a player bets after the flop with a hand that misses the board from how often they
 #        bet when nobody has yet on that street: in round 8, players who bet ~25% of the time almost never
 #        did it with a miss, and those who bet 85%+ did it as often with a miss as with a hit.
+#   v4.4 after the flop, guesses how often a player who has bet or raised on a street folds when raised, from how
+#        often they have, not from how often they fold to a first bet: in round 8, 31% against 45%.
 # =====================================================================================================================
 
 SHORT_STACK_BB = 12     # Below this many big blinds (effective stack), preflop play is shove or fold
@@ -154,10 +156,11 @@ def learn(record: HandRecord):
     learned.add(key)
 
     top, street = 0, 0  # The biggest bet on this street so far
+    bettors = set()     # After the flop: who has bet or raised on this street
     raised = {}         # Before the flop: what each player had bet when they last raised
     for action in record.actions:
         if action.street != street:
-            top, street = 0, action.street
+            top, street, bettors = 0, action.street, set()
         if street > 0 and action.kind in (Action.Kind.CALL, Action.Kind.RAISE):
             stats[action.id]["post_vol"] += 1  # Put chips in after the flop by choice
         if street > 0 and top == 0:  # Free to bet after the flop (nobody has yet on this street)
@@ -166,6 +169,11 @@ def learn(record: HandRecord):
         if street > 0 and top > 0:  # Facing a bet after the flop
             stats[action.id]["faced"] += 1
             stats[action.id]["folded"] += action.kind is Action.Kind.FOLD
+        if street > 0 and action.id in bettors:  # Raised after betting or raising on this street
+            stats[action.id]["faced_pr"] += 1
+            stats[action.id]["folded_pr"] += action.kind is Action.Kind.FOLD
+        if street > 0 and action.kind is Action.Kind.RAISE:
+            bettors.add(action.id)
         if street == 0 and top > record.big_blind:  # Facing a raise before the flop (blinds aren't actions)
             stats[action.id]["faced_pre"] += 1
             stats[action.id]["folded_pre"] += action.kind is Action.Kind.FOLD
@@ -541,9 +549,13 @@ def postflop(table: Table, deadline: float) -> Action:
     pot, to_call, left = table.pot, table.to_call, table.left
     calling = win * (pot + to_call) - to_call
 
-    folds = 1.0  # The chance everyone folds to a raise
+    # The chance everyone folds to a raise. A player who has bet or raised on this street folds to a raise far less
+    # often than to a first bet (round 8: 31% against 45%, and 34% raised again), so has a rate of their own.
+    street = len(state.community_cards) - 2
+    folds = 1.0
     for p in table.opponents:
-        folds *= rate(p.id, "folded", "faced", 0.4)
+        bet = any(a.id == p.id and a.street == street and a.kind is Action.Kind.RAISE for a in state.history)
+        folds *= rate(p.id, "folded_pr", "faced_pr", 0.3) if bet else rate(p.id, "folded", "faced", 0.4)
 
     # Short of chips, every raise is all in. Called, our chances are a bit worse, as they call with their better hands.
     if left < 2 * pot or me.chips_in_stack < SHORT_STACK_BB * table.bb:
